@@ -1,0 +1,105 @@
+#!/bin/bash
+# Double-click installer for .deb files. Opened by install-deb.desktop.
+export LC_ALL=C.UTF-8
+T="Install app"
+LOG="${XDG_CACHE_HOME:-$HOME/.cache}/install-deb.log"
+mkdir -p "$(dirname "$LOG")"
+fail() { zenity --error --no-markup --width=460 --title="$T" --text="$1"; exit 1; }
+
+# One install at a time: a second double-click would only queue behind the first.
+exec 9> "${XDG_RUNTIME_DIR:-$HOME/.cache}/install-deb.lock"
+if ! flock -n 9; then
+  zenity --info --no-markup --width=460 --title="$T" --text="An install is already running. Wait for it to finish, then try again."
+  exit 0
+fi
+
+[ -n "$1" ] || fail "Double-click a .deb file to install it."
+deb=$(realpath -- "$1")
+name=$(dpkg-deb -f "$deb" Package 2>/dev/null)
+[ -n "$name" ] || fail "This file is damaged or isn't an app installer. Try downloading it again."
+new=$(dpkg-deb -f "$deb" Version)
+about=$(dpkg-deb -f "$deb" Description | head -n1)
+old=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$name" 2>/dev/null | sed -n 's/^installed //p')
+
+button="Install"; msg="Install $name $new?"; extra=()
+if [ -n "$old" ]; then
+  if [ "$old" = "$new" ]; then
+    button="Reinstall"; msg="$name $new is already installed. Install it again?"; extra=(--reinstall)
+  elif dpkg --compare-versions "$new" lt "$old"; then
+    button="Go back to older"; msg="You have a NEWER version of $name.
+
+Installed: $old
+This file: $new
+
+Replace it with the older one?"; extra=(--allow-downgrades)
+  else
+    button="Update"; msg="Update $name from $old to $new?"
+  fi
+fi
+
+# Dry run, no password needed: finds problems and anything that would be removed.
+if ! plan=$(apt-get -s "${extra[@]}" install "$deb" 2>&1); then
+  printf '%s\n' "$plan" > "$LOG"
+  fail "$name can't be installed on this computer:
+
+$(printf '%s\n' "$plan" | grep -vE '^(Reading|Building|NOTE|WARNING)' | tail -n 8)"
+fi
+gone=$(printf '%s\n' "$plan" | awk '/^Remv /{print $2}')
+[ -n "$gone" ] && msg="$msg
+
+WARNING, this will REMOVE:
+$gone"
+
+# Nothing else needed: use only this file. Otherwise apt downloads the same version
+# again when the app's own update source also has it.
+if [ "$(printf '%s\n' "$plan" | grep -c '^Inst ')" -le 1 ] && [ -z "$gone" ]; then
+  only=(-o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null
+        -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=)
+  apt-get -s "${extra[@]}" "${only[@]}" install "$deb" >/dev/null 2>&1 && extra+=("${only[@]}")
+fi
+
+zenity --question --no-markup --width=460 --title="$T" --ok-label="$button" --cancel-label="Cancel" --text="$msg
+
+$about" || exit 0
+
+pkexec env DEBIAN_FRONTEND=noninteractive apt-get -y "${extra[@]}" \
+  -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+  install "$deb" > "$LOG" 2>&1 9>&- &
+job=$!
+( while kill -0 $job 2>/dev/null; do
+    case "$(tail -n1 "$LOG" 2>/dev/null)" in
+      Waiting*) echo "# Waiting for another install or update to finish..." ;;
+      Get:*)    echo "# Downloading what $name needs..." ;;
+      *)        echo "# Installing $name..." ;;
+    esac
+    sleep 0.5
+  done ) 9>&- |
+  zenity --progress --pulsate --auto-close --no-cancel --width=460 --title="$T" --text="Installing $name..." 2>/dev/null 9>&-
+kill -0 $job 2>/dev/null && notify-send "$T" "$name is still installing. A box will tell you when it's done."
+wait $job; rc=$?
+[ $rc = 126 ] && exit 0   # password box closed
+[ $rc = 0 ] || fail "$name was not installed.
+
+$(grep -E '^(E:|dpkg: error)' "$LOG" | head -n 6)
+
+Full details: $LOG"
+
+exec 9>&-   # finished: the next install may start
+if [ -n "$old" ]; then
+  zenity --info --no-markup --width=460 --title="$T" --text="$name is now version $new.
+
+If it's open, close all its windows and open it again to get the new version."
+  exit 0
+fi
+
+# Offer to open it, using the app's own menu entry.
+app=""
+while read -r f; do
+  grep -qi '^NoDisplay=true' "$f" || { app=$(basename "$f" .desktop); break; }
+done < <(dpkg -L "$name" | grep '^/usr/share/applications/[^/]*\.desktop$')
+if [ -n "$app" ]; then
+  zenity --question --no-markup --width=460 --title="$T" --ok-label="Open it" --cancel-label="Close" \
+    --text="$name is installed. It's also in your apps menu." && gtk-launch "$app"
+else
+  zenity --info --no-markup --width=460 --title="$T" --text="$name is installed."
+fi
