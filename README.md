@@ -4,9 +4,23 @@ Double-click a downloaded app on Linux and it installs. It works with `.deb` fil
 
 On Ubuntu, double-clicking a `.deb` can open the archive viewer instead of installing it, and an AppImage often won't start until you change its file permissions. This small script fixes both.
 
+![Double-clicking an AppImage, installing it, moving the download to the trash and opening the app](docs/demo.gif)
+
 ## Set it up
 
-You do this once, in a terminal:
+You only do this once.
+
+**Ubuntu, Debian, Mint and others that use `.deb`:**
+
+1. Download the `.deb` from the [latest release](https://github.com/StevieC87/sitegoose-linux-installer/releases/latest).
+2. Install it. If double-clicking doesn't work yet (that's what this fixes), open a terminal and run:
+   ```sh
+   sudo apt install ~/Downloads/sitegoose-installer_*_all.deb
+   ```
+
+It works for everyone on the computer. If you've already chosen another app for these files, your choice is kept.
+
+**Any other system, or without `sudo`:**
 
 ```sh
 git clone https://github.com/StevieC87/sitegoose-linux-installer.git
@@ -14,14 +28,14 @@ cd sitegoose-linux-installer
 ./install.sh
 ```
 
-It installs for your user only and doesn't need `sudo`.
+This sets it up for your user only.
 
 ## Install an app
 
 1. Double-click the `.deb` or `.AppImage` file.
 2. Click **Install** (a `.deb` says **Update** if you have an older version).
 3. For a `.deb`, type your password. An AppImage normally doesn't need it.
-4. Click **Open it** when it's done.
+4. Click **Open it** when it's done. **Trash the download** moves the file you downloaded to the trash.
 
 If another app opens the file, right-click it, choose **Open With…** and pick **SiteGoose Linux Installer**.
 
@@ -34,7 +48,7 @@ If another app opens the file, right-click it, choose **Open With…** and pick 
 
 ## What it does with an AppImage
 
-- Copies it to `~/Applications` and makes it runnable. Your download stays where it is.
+- Copies it to `~/Applications` and makes it runnable. Your download stays where it is unless you click **Trash the download**.
 - Adds it to your apps menu with its own name and icon.
 - Asks before replacing a copy you installed earlier.
 - Offers to add FUSE 2 if the app needs it and your system uses `apt`.
@@ -59,6 +73,14 @@ To remove one, right-click its icon in the apps menu and choose **Remove this ap
 It needs `zenity`, and `pkexec` for `.deb` files. `install.sh` tells you if something is missing.
 
 ## Remove it
+
+If you installed the `.deb`:
+
+```sh
+sudo apt remove sitegoose-installer
+```
+
+If you used `install.sh`:
 
 ```sh
 ./uninstall.sh

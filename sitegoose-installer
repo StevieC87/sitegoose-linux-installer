@@ -14,6 +14,33 @@ mkdir -p "$(dirname "$LOG")"
 fail() { zenity --error --no-markup --width=460 --title="$T" --text="$1"; exit 1; }
 hex() { od -An -tx1 -j"$2" -N"$3" "$1" 2>/dev/null | tr -d ' \n'; }
 
+# Last box after a good install. $1 is the text; $2, if given, is the button that opens the app.
+# Succeeds only when that button is clicked. "Trash the download" shows the box again without it.
+TRASH="Trash the download"
+finish() {
+  local text="$1" open="$2" answer rc extra=(--extra-button="$TRASH")
+  while :; do
+    if [ -n "$open" ]; then
+      answer=$(zenity --question --no-markup --width=460 --title="$T" --ok-label="$open" --cancel-label="Close" "${extra[@]}" --text="$text")
+    else
+      answer=$(zenity --info --no-markup --width=460 --title="$T" --ok-label="Close" "${extra[@]}" --text="$text")
+    fi
+    rc=$?
+    if [ "$answer" != "$TRASH" ]; then
+      [ $rc = 0 ] && [ -n "$open" ]
+      return
+    fi
+    extra=()
+    if gio trash -- "$FILE" 2>/dev/null; then text="$1
+
+The download is in the trash."
+    else text="$1
+
+The download couldn't be moved to the trash. It's still here: $FILE"
+    fi
+  done
+}
+
 # Shows a moving bar until job $1 ends; $2 is the app's name.
 progress() {
   ( while kill -0 "$1" 2>/dev/null; do
@@ -190,16 +217,16 @@ Replace it with this file${ver:+ (version $ver)}?" || exit 0
   mv -f -- "$WORK/app" "$APPS/$id.AppImage" && mv -f -- "$WORK/entry" "$MENU/sitegoose-$id.desktop" ||
     fail "$name could not be saved in $APPS."
   command -v update-desktop-database >/dev/null && update-desktop-database "$MENU" 2>/dev/null
+  rm -rf -- "${WORK:?}"   # the unpacked copy can be large, and the next box may stay open
   exec 9>&-   # finished: the next install may start
 
   if [ -n "$update" ]; then
-    zenity --info --no-markup --width=460 --title="$T" --text="$name is updated.
+    finish "$name is updated.
 
 If it's open, close all its windows and open it again to get the new version."
     exit 0
   fi
-  zenity --question --no-markup --width=460 --title="$T" --ok-label="Open it" --cancel-label="Close" \
-    --text="$name is installed. It's also in your apps menu." || exit 0
+  finish "$name is installed. It's also in your apps menu." "Open it" || exit 0
   : > "$LOG"
   gtk-launch "sitegoose-$id" >> "$LOG" 2>&1
   # An app that can't start usually says so within seconds.
@@ -229,6 +256,7 @@ fi
 [ -n "$1" ] || fail "Double-click a .deb or AppImage file to install it."
 [ -f "$1" ] || fail "That file isn't there any more."
 deb=$(realpath -- "$1")
+FILE=$(realpath -s -- "$1")   # as double-clicked, so a link is trashed rather than what it points to
 
 # An AppImage is a program file with "AI" at byte 8.
 [ "$(hex "$deb" 0 4)$(hex "$deb" 8 2)" = 7f454c464149 ] && install_appimage "$deb"
@@ -264,7 +292,7 @@ if ! plan=$(apt-get -s "${extra[@]}" install "$deb" 2>&1); then
   printf '%s\n' "$plan" > "$LOG"
   fail "$name can't be installed on this computer:
 
-$(printf '%s\n' "$plan" | grep -vE '^(Reading|Building|NOTE|WARNING)' | tail -n 8)"
+$(printf '%s\n' "$plan" | grep -E 'Depends:|Conflicts:|Breaks:|^E:' | sed 's/^ *//' | head -n 8)"
 fi
 gone=$(printf '%s\n' "$plan" | awk '/^Remv /{print $2}')
 [ -n "$gone" ] && msg="$msg
@@ -297,7 +325,7 @@ Full details: $LOG"
 
 exec 9>&-   # finished: the next install may start
 if [ -n "$old" ]; then
-  zenity --info --no-markup --width=460 --title="$T" --text="$name is now version $new.
+  finish "$name is now version $new.
 
 If it's open, close all its windows and open it again to get the new version."
   exit 0
@@ -309,8 +337,8 @@ while read -r f; do
   grep -qi '^NoDisplay=true' "$f" || { app=$(basename "$f" .desktop); break; }
 done < <(dpkg -L "$name" 2>/dev/null | grep '^/usr/share/applications/[^/]*\.desktop$')
 if [ -n "$app" ]; then
-  zenity --question --no-markup --width=460 --title="$T" --ok-label="Open it" --cancel-label="Close" \
-    --text="$name is installed. It's also in your apps menu." && gtk-launch "$app"
+  finish "$name is installed. It's also in your apps menu." "Open it" && gtk-launch "$app"
 else
-  zenity --info --no-markup --width=460 --title="$T" --text="$name is installed."
+  finish "$name is installed."
 fi
+exit 0

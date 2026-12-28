@@ -6,7 +6,7 @@ bin="$HOME/.local/bin"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/sitegoose-installer"
 
-need="zenity xdg-mime gtk-launch notify-send flock awk"
+need="zenity xdg-mime gtk-launch notify-send flock awk gio"
 types="application/vnd.appimage application/x-iso9660-appimage"
 # Only systems with apt can install .deb files; the rest get AppImages.
 if command -v apt-get >/dev/null; then
@@ -17,7 +17,7 @@ missing=""
 for t in $need; do command -v "$t" >/dev/null || missing="$missing $t"; done
 if [ -n "$missing" ]; then
   echo "Missing:$missing"
-  echo "On Ubuntu: sudo apt install pkexec zenity xdg-utils libgtk-3-bin libnotify-bin"
+  echo "On Ubuntu: sudo apt install pkexec zenity xdg-utils libgtk-3-bin libnotify-bin libglib2.0-bin"
   exit 1
 fi
 
