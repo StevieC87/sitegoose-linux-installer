@@ -1,0 +1,316 @@
+#!/bin/bash
+# SiteGoose Linux Installer: double-click a .deb or AppImage to install it.
+# Usage: sitegoose-installer FILE
+#        sitegoose-installer --remove ID    (AppImages only, from the right-click menu)
+export LC_ALL=C.UTF-8
+T="Install app"
+LOG="${XDG_CACHE_HOME:-$HOME/.cache}/sitegoose-installer.log"
+APPS="$HOME/Applications"
+MENU="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/sitegoose-installer"
+WORK=""
+mkdir -p "$(dirname "$LOG")"
+
+fail() { zenity --error --no-markup --width=460 --title="$T" --text="$1"; exit 1; }
+hex() { od -An -tx1 -j"$2" -N"$3" "$1" 2>/dev/null | tr -d ' \n'; }
+
+# Shows a moving bar until job $1 ends; $2 is the app's name.
+progress() {
+  ( while kill -0 "$1" 2>/dev/null; do
+      case "$(tail -n1 "$LOG" 2>/dev/null)" in
+        Waiting*) echo "# Waiting for another install or update to finish..." ;;
+        Get:*)    echo "# Downloading what $2 needs..." ;;
+        *)        echo "# Installing $2..." ;;
+      esac
+      sleep 0.5
+    done ) 9>&- |
+    zenity --progress --pulsate --auto-close --no-cancel --width=460 --title="$T" --text="Installing $2..." 2>/dev/null 9>&-
+  kill -0 "$1" 2>/dev/null && notify-send "$T" "$2 is still installing. A box will tell you when it's done."
+}
+
+apt_install() {
+  pkexec env DEBIAN_FRONTEND=noninteractive apt-get -y \
+    -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+    "$@" > "$LOG" 2>&1 9>&-
+}
+
+# ---------------------------------------------------------------- AppImage
+
+# Reads one key from the [Desktop Entry] part of a menu file.
+key() {
+  awk -v k="$2=" '/^\[/{on=($0=="[Desktop Entry]")} on && index($0,k)==1{print substr($0,length(k)+1); exit}' "$1"
+}
+
+remove_appimage() {
+  local id="$1" name
+  [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [ -f "$MENU/sitegoose-$id.desktop" ] || fail "That app isn't installed."
+  name=$(key "$MENU/sitegoose-$id.desktop" Name)
+  zenity --question --no-markup --width=460 --title="Remove app" --ok-label="Remove" --cancel-label="Cancel" \
+    --text="Remove ${name:-$id}? Its settings and your files stay." || exit 0
+  rm -f -- "${MENU:?}/sitegoose-${id:?}.desktop" "${APPS:?}/${id:?}.AppImage" \
+    "${ICONS:?}/${id:?}.png" "${ICONS:?}/${id:?}.svg"
+  exit 0
+}
+
+# Old-style AppImages can't start without FUSE 2, which newer systems leave out.
+need_fuse2() {
+  head -c 400000 "$1" | grep -a 'libfuse\.so\.2' >/dev/null || return 0
+  PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null | grep 'libfuse\.so\.2 ' >/dev/null && return 0
+  local pkg="" p job rc
+  if command -v apt-get >/dev/null; then
+    for p in libfuse2t64 libfuse2; do
+      apt-get -s install "$p" >/dev/null 2>&1 && { pkg=$p; break; }
+    done
+  fi
+  [ -n "$pkg" ] || fail "This app needs FUSE 2 (libfuse.so.2), which isn't on this computer. Install it from your system's packages, then try again."
+  zenity --question --no-markup --width=460 --title="$T" --ok-label="Add it" --cancel-label="Cancel" \
+    --text="This app needs a small system part called FUSE 2 ($pkg). Add it? You'll be asked for your password." || exit 0
+  apt_install install "$pkg" &
+  job=$!
+  progress $job "$pkg"
+  wait $job; rc=$?
+  [ $rc = 126 ] && exit 0
+  [ $rc = 0 ] || fail "$pkg was not installed, so this app can't start.
+
+Full details: $LOG"
+}
+
+install_appimage() {
+  local file="$1" label root top src="" id="" name="" ver="" old="" update="" icon ext="" iconline job
+  label=$(basename -- "$file"); label=${label%.[Aa]pp[Ii]mage}
+
+  case "$(hex "$file" 18 1):$(uname -m)" in
+    3e:x86_64|b7:aarch64|28:armv7l|03:i?86|03:x86_64) ;;
+    *) fail "This app is made for a different kind of processor. Look for a download marked $(uname -m)." ;;
+  esac
+  zenity --question --no-markup --width=460 --title="$T" --ok-label="Install" --cancel-label="Cancel" \
+    --text="Install $label?
+
+Only continue if you trust where you got it." || exit 0
+  need_fuse2 "$file"
+
+  # Work next to the final place, so the last step is a plain rename.
+  mkdir -p "$APPS" "$MENU" "$ICONS"
+  WORK=$(mktemp -d "$APPS/.installing.XXXXXX") || fail "Can't write to $APPS."
+  trap 'rm -rf -- "${WORK:?}"' EXIT
+  : > "$LOG"
+  (
+    cp -- "$file" "$WORK/app" && chmod 755 "$WORK/app" || exit 1
+    # Type 2 AppImages can unpack themselves; that's where the name and icon are.
+    if [ "$(hex "$file" 10 1)" = 02 ]; then
+      # A half-finished download fails here, before anything is installed.
+      cd "$WORK" && ./app --appimage-extract > /dev/null 2>> "$LOG" || exit 2
+    fi
+    exit 0
+  ) 2>> "$LOG" 9>&- &
+  job=$!
+  progress $job "$label"
+  wait $job
+  case $? in
+    0) ;;
+    2) fail "$label couldn't be unpacked. The download is probably incomplete, or the disk is full. Try downloading it again." ;;
+    *) fail "$label could not be copied to $APPS. Is the disk full?" ;;
+  esac
+
+  root=$(realpath -- "$WORK/squashfs-root")
+  top=$(find "$root" -maxdepth 1 -name '*.desktop' 2>/dev/null | head -n1)
+  if [ -n "$top" ]; then
+    id=$(basename -- "$top" .desktop)
+    src=$(realpath -- "$top")
+    # A link that leaves the package is not a menu entry to copy.
+    case "$src" in "$root"/*) [ -f "$src" ] || src="" ;; *) src="" ;; esac
+  fi
+  id=$(printf '%s' "${id:-$label}" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^[^A-Za-z0-9]*//')
+  id=${id:-app}
+  if [ -n "$src" ]; then name=$(key "$src" Name); ver=$(key "$src" X-AppImage-Version); fi
+  name=${name:-$label}
+
+  if [ -f "$MENU/sitegoose-$id.desktop" ]; then
+    update=1; old=$(key "$MENU/sitegoose-$id.desktop" X-AppImage-Version)
+    zenity --question --no-markup --width=460 --title="$T" --ok-label="Replace" --cancel-label="Cancel" \
+      --text="$name is already installed${old:+ (version $old)}.
+
+Replace it with this file${ver:+ (version $ver)}?" || exit 0
+  fi
+
+  # Icon: the package's own, copied out so it shows when the app isn't running.
+  icon=$(realpath -- "$root/.DirIcon" 2>/dev/null)
+  if [ ! -f "$icon" ]; then
+    icon=$(find "$root" -maxdepth 1 \( -name '*.png' -o -name '*.svg' \) 2>/dev/null | head -n1)
+    icon=$(realpath -- "${icon:-/}" 2>/dev/null)
+  fi
+  iconline=application-x-executable
+  case "$icon" in "$root"/*)
+    if [ "$(hex "$icon" 0 4)" = 89504e47 ]; then ext=png
+    elif head -c 4000 "$icon" 2>/dev/null | grep -a '<svg' >/dev/null; then ext=svg
+    fi ;;
+  esac
+  if [ -n "$ext" ]; then
+    rm -f -- "${ICONS:?}/${id:?}.png" "${ICONS:?}/${id:?}.svg"
+    cp -- "$icon" "$ICONS/$id.$ext" && iconline="$ICONS/$id.$ext"
+  fi
+
+  if [ -z "$src" ]; then
+    src="$WORK/made.desktop"
+    printf '[Desktop Entry]\nType=Application\nName=%s\nExec=app\nCategories=Utility;\n' "$name" > "$src"
+  fi
+  # Point the app's own menu entry at the installed file and add "Remove" to its right-click menu.
+  APP="$APPS/$id.AppImage" ICON="$iconline" ID="$id" SELF="$(realpath -- "$0")" awk '
+    function finish() {
+      if (!main) return
+      main=0
+      print "Icon=" ENVIRON["ICON"]
+      if (!wm) print "StartupWMClass=" ENVIRON["ID"]
+      print "Actions=" actions "sitegoose-remove;"
+    }
+    { sub(/\r$/, "") }
+    /^\[/ { finish(); main=($0=="[Desktop Entry]") }
+    /^(TryExec|DBusActivatable|Path)=/ { next }
+    main && /^Icon(\[.*\])?=/ { next }
+    main && /^Actions=/ { actions=substr($0,9); if (actions != "" && actions !~ /;$/) actions=actions ";"; next }
+    main && /^StartupWMClass=/ { wm=1 }
+    /^Exec=/ {
+      rest=substr($0,6)
+      if (rest ~ /^env /) {
+        sub(/^env +/, "", rest)
+        while (rest ~ /^[A-Za-z_][A-Za-z0-9_]*=[^ ]* /) sub(/^[^ ]+ +/, "", rest)
+      }
+      if (rest ~ /^"/) sub(/^"[^"]*"/, "", rest); else sub(/^[^ ]+/, "", rest)
+      print "Exec=\"" ENVIRON["APP"] "\"" rest
+      next
+    }
+    { print }
+    END {
+      finish()
+      print "\n[Desktop Action sitegoose-remove]\nName=Remove this app"
+      print "Exec=\"" ENVIRON["SELF"] "\" --remove " ENVIRON["ID"]
+    }' "$src" > "$WORK/entry"
+  chmod 644 "$WORK/entry"
+
+  mv -f -- "$WORK/app" "$APPS/$id.AppImage" && mv -f -- "$WORK/entry" "$MENU/sitegoose-$id.desktop" ||
+    fail "$name could not be saved in $APPS."
+  command -v update-desktop-database >/dev/null && update-desktop-database "$MENU" 2>/dev/null
+  exec 9>&-   # finished: the next install may start
+
+  if [ -n "$update" ]; then
+    zenity --info --no-markup --width=460 --title="$T" --text="$name is updated.
+
+If it's open, close all its windows and open it again to get the new version."
+    exit 0
+  fi
+  zenity --question --no-markup --width=460 --title="$T" --ok-label="Open it" --cancel-label="Close" \
+    --text="$name is installed. It's also in your apps menu." || exit 0
+  : > "$LOG"
+  gtk-launch "sitegoose-$id" >> "$LOG" 2>&1
+  # An app that can't start usually says so within seconds.
+  sleep 5
+  if grep -iE 'no usable sandbox|SUID sandbox helper' "$LOG" >/dev/null; then
+    fail "$name is installed, but this system blocks the safety sandbox it needs, so it can't open.
+
+If the app's website also has a .deb, install that instead."
+  elif grep -E 'dlopen\(\): error|Cannot mount AppImage|error while loading shared libraries' "$LOG" >/dev/null; then
+    fail "$name is installed, but it couldn't open:
+
+$(tail -n 5 "$LOG")"
+  fi
+  exit 0
+}
+
+# ------------------------------------------------------------------- start
+
+# One install at a time: a second double-click would only queue behind the first.
+exec 9> "${XDG_RUNTIME_DIR:-$HOME/.cache}/sitegoose-installer.lock"
+if ! flock -n 9; then
+  zenity --info --no-markup --width=460 --title="$T" --text="An install is already running. Wait for it to finish, then try again."
+  exit 0
+fi
+
+[ "$1" = --remove ] && remove_appimage "$2"
+[ -n "$1" ] || fail "Double-click a .deb or AppImage file to install it."
+[ -f "$1" ] || fail "That file isn't there any more."
+deb=$(realpath -- "$1")
+
+# An AppImage is a program file with "AI" at byte 8.
+[ "$(hex "$deb" 0 4)$(hex "$deb" 8 2)" = 7f454c464149 ] && install_appimage "$deb"
+case "$deb" in *.[Aa]pp[Ii]mage) fail "This AppImage is damaged or incomplete. Try downloading it again." ;; esac
+
+# -------------------------------------------------------------------- .deb
+
+command -v apt-get >/dev/null || fail "This system doesn't use .deb files. Look for an AppImage, or a package made for your system."
+name=$(dpkg-deb -f "$deb" Package 2>/dev/null)
+[ -n "$name" ] || fail "This file is damaged or isn't an app installer. Try downloading it again."
+new=$(dpkg-deb -f "$deb" Version)
+about=$(dpkg-deb -f "$deb" Description | head -n1)
+old=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$name" 2>/dev/null | sed -n 's/^installed //p')
+
+button="Install"; msg="Install $name $new?"; extra=()
+if [ -n "$old" ]; then
+  if [ "$old" = "$new" ]; then
+    button="Reinstall"; msg="$name $new is already installed. Install it again?"; extra=(--reinstall)
+  elif dpkg --compare-versions "$new" lt "$old"; then
+    button="Go back to older"; msg="You have a NEWER version of $name.
+
+Installed: $old
+This file: $new
+
+Replace it with the older one?"; extra=(--allow-downgrades)
+  else
+    button="Update"; msg="Update $name from $old to $new?"
+  fi
+fi
+
+# Dry run, no password needed: finds problems and anything that would be removed.
+if ! plan=$(apt-get -s "${extra[@]}" install "$deb" 2>&1); then
+  printf '%s\n' "$plan" > "$LOG"
+  fail "$name can't be installed on this computer:
+
+$(printf '%s\n' "$plan" | grep -vE '^(Reading|Building|NOTE|WARNING)' | tail -n 8)"
+fi
+gone=$(printf '%s\n' "$plan" | awk '/^Remv /{print $2}')
+[ -n "$gone" ] && msg="$msg
+
+WARNING, this will REMOVE:
+$gone"
+
+# Nothing else needed: use only this file. Otherwise apt downloads the same version
+# again when the app's own update source also has it.
+if [ "$(printf '%s\n' "$plan" | grep -c '^Inst ')" -le 1 ] && [ -z "$gone" ]; then
+  only=(-o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null
+        -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=)
+  apt-get -s "${extra[@]}" "${only[@]}" install "$deb" >/dev/null 2>&1 && extra+=("${only[@]}")
+fi
+
+zenity --question --no-markup --width=460 --title="$T" --ok-label="$button" --cancel-label="Cancel" --text="$msg
+
+$about" || exit 0
+
+apt_install "${extra[@]}" install "$deb" &
+job=$!
+progress $job "$name"
+wait $job; rc=$?
+[ $rc = 126 ] && exit 0   # password box closed
+[ $rc = 0 ] || fail "$name was not installed.
+
+$(grep -E '^(E:|dpkg: error)' "$LOG" | head -n 6)
+
+Full details: $LOG"
+
+exec 9>&-   # finished: the next install may start
+if [ -n "$old" ]; then
+  zenity --info --no-markup --width=460 --title="$T" --text="$name is now version $new.
+
+If it's open, close all its windows and open it again to get the new version."
+  exit 0
+fi
+
+# Offer to open it, using the app's own menu entry.
+app=""
+while read -r f; do
+  grep -qi '^NoDisplay=true' "$f" || { app=$(basename "$f" .desktop); break; }
+done < <(dpkg -L "$name" 2>/dev/null | grep '^/usr/share/applications/[^/]*\.desktop$')
+if [ -n "$app" ]; then
+  zenity --question --no-markup --width=460 --title="$T" --ok-label="Open it" --cancel-label="Close" \
+    --text="$name is installed. It's also in your apps menu." && gtk-launch "$app"
+else
+  zenity --info --no-markup --width=460 --title="$T" --text="$name is installed."
+fi
